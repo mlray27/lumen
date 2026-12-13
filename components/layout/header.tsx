@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { BackendBadge } from "@/components/backend-badge";
 import { ThemeToggle } from "@/components/theme-toggle";
 
 const navLinks = [
@@ -22,7 +23,8 @@ export function Header() {
             </Link>
           ))}
         </nav>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-3">
+          <BackendBadge />
           <Link href="/login" className="text-sm hover:underline">
             Sign in
           </Link>
