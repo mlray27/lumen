@@ -23,5 +23,6 @@ export function topK(values: ArrayLike<number>, k: number): TopKItem[] {
   const items: TopKItem[] = [];
   for (let i = 0; i < values.length; i++) items.push({ index: i, value: values[i]! });
   items.sort((a, b) => b.value - a.value);
+  //items.sort((a, b) => a.value - b.value);
   return items.slice(0, Math.max(0, k));
 }
