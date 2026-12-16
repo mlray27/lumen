@@ -1,81 +1,102 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
-import type { Backend } from "@/lib/inference/backend";
+import { type LoaderState, ModelLoader } from "@/components/lab/model-loader";
 import { Comlink, getInferenceWorker } from "@/lib/inference/client";
-import type { Prediction } from "@/lib/inference/worker";
+import { DEFAULT_TEXT_MODEL, getModel } from "@/lib/inference/models";
+import type { LoadProgress, Prediction } from "@/lib/inference/worker";
 
+const MODEL_ID = DEFAULT_TEXT_MODEL;
+const MODEL = getModel(MODEL_ID);
 const PROMPT = "The capital of France is";
 const BENCH_RUNS = 10;
 
-type Status =
-  | { kind: "idle" }
-  | { kind: "busy"; message: string }
-  | { kind: "ready"; backend: Backend }
-  | { kind: "error"; message: string };
-
 export function NextTokenDemo() {
-  const [status, setStatus] = useState<Status>({ kind: "idle" });
-  const [backend, setBackend] = useState<Backend | null>(null);
+  const [loader, setLoader] = useState<LoaderState>({ kind: "checking" });
+  const [busy, setBusy] = useState(false);
   const [predictions, setPredictions] = useState<Prediction[]>([]);
   const [timings, setTimings] = useState<number[]>([]);
 
-  async function ensureLoaded(): Promise<Backend> {
-    if (backend) return backend;
-    const worker = getInferenceWorker();
-    setStatus({ kind: "busy", message: "Starting worker..." });
-    // Comlink.proxy lets the worker call this function back across threads.
-    const result = await worker.load(
-      Comlink.proxy((message: string) => setStatus({ kind: "busy", message })),
-    );
-    setBackend(result.backend);
-    return result.backend;
+  // On first render, ask the worker whether the model is already cached.
+  useEffect(() => {
+    let cancelled = false;
+    getInferenceWorker()
+      .isCached(MODEL_ID)
+      .then((cached) => {
+        if (!cancelled) setLoader({ kind: "not-loaded", cached });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function ensureLoaded() {
+    if (loader.kind === "ready") return;
+    const onProgress = (p: LoadProgress) =>
+      setLoader(
+        p.phase === "download"
+          ? { kind: "downloading", loadedBytes: p.loadedBytes, totalBytes: p.totalBytes }
+          : { kind: "warming-up" },
+      );
+    const { backend } = await getInferenceWorker().load(MODEL_ID, Comlink.proxy(onProgress));
+    setLoader({ kind: "ready", backend });
   }
 
-  async function predict() {
+  // Wraps an action: disables buttons while it runs and shows errors in the loader.
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
     try {
-      const b = await ensureLoaded();
-      setStatus({ kind: "busy", message: "Predicting..." });
+      await action();
+    } catch (err) {
+      setLoader({ kind: "error", message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const predict = () =>
+    run(async () => {
+      await ensureLoaded();
       setPredictions(await getInferenceWorker().nextTokens(PROMPT, 5));
-      setStatus({ kind: "ready", backend: b });
-    } catch (err) {
-      setStatus({ kind: "error", message: err instanceof Error ? err.message : String(err) });
-    }
-  }
+    });
 
-  async function runBenchmark() {
-    try {
-      const b = await ensureLoaded();
-      setStatus({ kind: "busy", message: `Timing ${BENCH_RUNS} runs...` });
+  const benchmark = () =>
+    run(async () => {
+      await ensureLoaded();
       setTimings(await getInferenceWorker().benchmark(PROMPT, BENCH_RUNS));
-      setStatus({ kind: "ready", backend: b });
-    } catch (err) {
-      setStatus({ kind: "error", message: err instanceof Error ? err.message : String(err) });
-    }
-  }
+    });
 
-  const busy = status.kind === "busy";
+  const clearCache = () =>
+    run(async () => {
+      await getInferenceWorker().clearCache(MODEL_ID);
+      setLoader({ kind: "not-loaded", cached: false });
+    });
 
   return (
     <section className="mt-8 space-y-4">
+      <ModelLoader model={MODEL} state={loader} />
       <p>
         Prompt: <code className="rounded bg-muted px-1.5 py-0.5">{PROMPT}</code>
       </p>
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <Button onClick={predict} disabled={busy}>
           Predict next token
         </Button>
-        <Button variant="outline" onClick={runBenchmark} disabled={busy}>
+        <Button variant="outline" onClick={benchmark} disabled={busy}>
           Benchmark {BENCH_RUNS} runs
+        </Button>
+        <Button
+          variant="ghost"
+          onClick={clearCache}
+          disabled={busy || loader.kind === "ready"}
+          title="Delete the downloaded model files (only before the model is loaded)"
+        >
+          Clear model cache
         </Button>
       </div>
 
       <FreezeCheck />
-
-      {busy && <p role="status">{status.message}</p>}
-      {status.kind === "error" && <p className="text-red-600">Error: {status.message}</p>}
-      {backend && <p className="text-sm text-muted-foreground">Backend: {backend}</p>}
 
       {predictions.length > 0 && (
         <ol className="space-y-1 font-mono">
@@ -103,7 +124,7 @@ function TimingSummary({ timings }: { timings: number[] }) {
   );
 }
 
-/** A counter that ticks every frame. If it keeps moving while the model runs, the page isn't frozen. */
+/** If this counter keeps responding while the model runs, the page isn't frozen. */
 function FreezeCheck() {
   const [count, setCount] = useState(0);
   return (

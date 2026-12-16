@@ -3,9 +3,11 @@
 import * as Comlink from "comlink";
 import type { PreTrainedModel, PreTrainedTokenizer } from "@huggingface/transformers";
 import { type Backend, detectBackend } from "./backend";
+import { type ModelId, getModel } from "./models";
 import { softmax, topK } from "./tensors";
 
-const MODEL_ID = "Xenova/distilgpt2";
+export type LoadProgress =
+  { phase: "download"; loadedBytes: number; totalBytes: number } | { phase: "warmup" };
 
 export interface Prediction {
   token: string;
@@ -15,27 +17,64 @@ export interface Prediction {
 // Module-level state: lives as long as the worker, so the model is loaded ONCE.
 let tokenizer: PreTrainedTokenizer | null = null;
 let model: PreTrainedModel | null = null;
+let loadedId: ModelId | null = null;
 let backend: Backend = "wasm";
 
-async function load(onProgress: (message: string) => void): Promise<{ backend: Backend }> {
-  if (model && tokenizer) return { backend };
+async function load(
+  modelId: ModelId,
+  onProgress: (progress: LoadProgress) => void,
+): Promise<{ backend: Backend }> {
+  if (loadedId === modelId && model && tokenizer) return { backend };
 
+  // Switching models: free the old one's GPU memory first.
+  await model?.dispose();
+  model = null;
+  tokenizer = null;
+  loadedId = null;
+
+  const info = getModel(modelId);
   const { AutoTokenizer, AutoModelForCausalLM } = await import("@huggingface/transformers");
   backend = await detectBackend();
-  tokenizer = await AutoTokenizer.from_pretrained(MODEL_ID);
-  model = await AutoModelForCausalLM.from_pretrained(MODEL_ID, {
+
+  // Download events fire many times per second. Only forward one per whole percent,
+  // so we don't flood the main thread with messages.
+  let lastPercent = -1;
+  tokenizer = await AutoTokenizer.from_pretrained(info.hubId);
+  model = await AutoModelForCausalLM.from_pretrained(info.hubId, {
     device: backend,
-    dtype: "q8",
-    progress_callback: (info) => {
-      if (info.status === "progress") {
-        onProgress(`Downloading ${info.file}: ${info.progress.toFixed(0)}%`);
-      }
+    dtype: info.dtype,
+    progress_callback: (p) => {
+      if (p.status !== "progress_total" || p.total === 0) return;
+      const percent = Math.floor((p.loaded / p.total) * 100);
+      if (percent === lastPercent) return;
+      lastPercent = percent;
+      onProgress({ phase: "download", loadedBytes: p.loaded, totalBytes: p.total });
     },
   });
+
   // Warm-up run: the first GPU run compiles shaders. Do it now so later timings are honest.
-  onProgress("Warming up...");
+  onProgress({ phase: "warmup" });
   await forward("Hello");
+  loadedId = modelId;
   return { backend };
+}
+
+/** True if every file this model needs is already in the browser cache. */
+async function isCached(modelId: ModelId): Promise<boolean> {
+  const info = getModel(modelId);
+  try {
+    const { ModelRegistry } = await import("@huggingface/transformers");
+    return await ModelRegistry.is_cached(info.hubId, { dtype: info.dtype });
+  } catch {
+    return false; // offline or Hub unreachable: treat as not cached
+  }
+}
+
+/** Deletes this model's files from the browser cache (handy for testing the progress bar). */
+async function clearCache(modelId: ModelId): Promise<void> {
+  const info = getModel(modelId);
+  const { ModelRegistry } = await import("@huggingface/transformers");
+  await ModelRegistry.clear_cache(info.hubId, { dtype: info.dtype, include_tokenizer: true });
 }
 
 async function forward(prompt: string): Promise<Float32Array> {
@@ -86,7 +125,7 @@ function readLogits(output: unknown): { data: Float32Array; dims: number[] } {
   throw new Error("Model output has no float32 logits");
 }
 
-const api = { load, nextTokens, benchmark };
+const api = { load, isCached, clearCache, nextTokens, benchmark };
 export type InferenceApi = typeof api;
 
 Comlink.expose(api);
